@@ -1,0 +1,6 @@
+{
+  "name": "NEON X — Ultimate Green Edition",
+  "description": "Next-generation emerald futuristic browser with real internet browsing, NEON Shield ad and tracker protection, Gemini-powered NEON AI assistant, 3D tab management, and Android Native Kotlin project export.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
