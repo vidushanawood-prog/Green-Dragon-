@@ -112,11 +112,16 @@ export function getGoogleSearchStatus(): GoogleSearchStatus {
             : 'Configure GOOGLE_CSE_API_KEY + GOOGLE_CSE_CX or GEMINI_API_KEY in server Secrets.',
       },
       images: {
-        supported: cfg.hasCse,
-        activeProvider: cfg.hasCse ? 'Google Programmable Search Images API' : null,
-        requiresConfig: cfg.hasCse
-          ? null
-          : 'Google Image Search requires GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX (with Image Search enabled in Programmable Search Engine).',
+        supported: cfg.hasCse || cfg.hasGemini,
+        activeProvider: cfg.hasCse
+          ? 'Google Programmable Search Images API'
+          : cfg.hasGemini
+            ? 'Google Search Grounding (Gemini API)'
+            : null,
+        requiresConfig:
+          cfg.hasCse || cfg.hasGemini
+            ? null
+            : 'Configure GEMINI_API_KEY in Settings > Secrets for live Google Search Grounding.',
       },
       videos: {
         supported: cfg.hasYoutube || cfg.hasCse || cfg.hasGemini,
@@ -178,14 +183,15 @@ function classifyGoogleError(
 
   if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return new DragonSearchError({
-      message: `${providerAttempted} returned HTTP 429 (Quota Exhausted). Your configured Google API key has exceeded its current rate limit or billing quota.`,
+      message:
+        'Live web search has temporarily reached its Gemini API quota or rate limit. Please wait a moment and try again, or verify your Gemini API plan and billing in Settings > Secrets.',
       statusCode: 429,
       code: 'GOOGLE_QUOTA_EXHAUSTED',
       providerAttempted,
       providerStatus: status,
       setupSteps: [
-        'Open Settings > Secrets and verify your active billing-enabled GEMINI_API_KEY quota, or check usage in Google AI Studio.',
-        'Alternatively, add GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX (Google Programmable Search JSON API) in server Secrets for dedicated Google Web & Image Search pagination.',
+        'Wait 30–60 seconds and click Retry Search if you hit a per-minute rate limit.',
+        'Open Settings > Secrets to check or switch to a billing-enabled GEMINI_API_KEY for higher Google Search Grounding quota.',
       ],
     });
   }
@@ -198,26 +204,27 @@ function classifyGoogleError(
     lower.includes('401')
   ) {
     return new DragonSearchError({
-      message: `${providerAttempted} rejected the configured server credentials (authentication or API permission error).`,
+      message:
+        'Your server Gemini API key could not be authorized for Google Search Grounding. Please verify GEMINI_API_KEY in Settings > Secrets.',
       statusCode: 403,
       code: 'GOOGLE_AUTH_ERROR',
       providerAttempted,
       providerStatus: status,
       setupSteps: [
-        'Verify that the configured Google API key is valid and has the required Google Search API enabled in Google Cloud / AI Studio.',
-        'Ensure environment variables are set on the server via Settings > Secrets (never in client code).',
+        'Open Settings > Secrets and verify that GEMINI_API_KEY is valid and active.',
       ],
     });
   }
 
   return new DragonSearchError({
-    message: `${providerAttempted} could not complete the search request: ${rawMessage.slice(0, 220)}`,
+    message:
+      'Live web search is temporarily unavailable. Please try your query again in a moment.',
     statusCode: 502,
     code: 'GOOGLE_UPSTREAM_ERROR',
     providerAttempted,
     providerStatus: status,
     setupSteps: [
-      'Retry the search in a moment, or verify your Google Cloud / AI Studio API configuration in Settings > Secrets.',
+      'Click Retry Search to try again, or check your GEMINI_API_KEY status in Settings > Secrets.',
     ],
   });
 }
@@ -478,24 +485,45 @@ async function fetchGeminiGoogleSearchGrounding(params: {
         : '';
 
   const promptByCategory: Record<SearchCategory, string> = {
-    web: `Use Google Search to find authoritative, relevant web sources for the search query "${query}". Provide a concise 2-3 sentence factual overview grounded in the search results. ${safeClause}`,
-    news: `Use Google Search to find the latest verified news articles about "${query}". Summarize the top recent developments in 2-3 clear sentences grounded in current news sources. ${safeClause}`,
-    videos: `Use Google Search to find official videos, talks, tutorials, or public video pages about "${query}". Summarize the best matching video sources in 2-3 concise sentences. ${safeClause}`,
-    images: '',
+    web: `Search the live web using Google Search for "${query}". Return a concise 2-3 sentence factual overview grounded in the most authoritative, relevant web sources. ${safeClause}`,
+    images: `Search the live web using Google Search for high-quality image galleries, official photography pages, and visual references for "${query}". Summarize the best visual sources in 2-3 concise sentences. ${safeClause}`,
+    news: `Search the live web using Google Search for the latest verified news articles about "${query}". Summarize the top recent developments in 2-3 clear sentences grounded in current news sources. ${safeClause}`,
+    videos: `Search the live web using Google Search for official videos, talks, tutorials, or public video pages about "${query}". Summarize the best matching video sources in 2-3 concise sentences. ${safeClause}`,
   };
 
   let response;
-  try {
-    response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: promptByCategory[category],
-      config: {
-        tools: [{ googleSearch: {} }],
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
-  } catch (err) {
-    throw classifyGoogleError(err, providerLabel, providerStatus);
+  let lastError: unknown = null;
+  const candidateModels: Array<{ model: string; useThinkingLow: boolean }> = [
+    { model: 'gemini-4-hydrogen', useThinkingLow: true },
+    { model: 'gemini-3.5-flash-lite', useThinkingLow: false },
+  ];
+
+  for (const candidate of candidateModels) {
+    try {
+      response = await ai.models.generateContent({
+        model: candidate.model,
+        contents: promptByCategory[category],
+        config: {
+          tools: [{ googleSearch: {} }],
+          ...(candidate.useThinkingLow
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        },
+      });
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      // Only fall through to Flash-Lite on transient quota/availability errors
+      if (!msg.includes('429') && !msg.includes('resource_exhausted') && !msg.includes('503')) {
+        break;
+      }
+    }
+  }
+
+  if (!response) {
+    throw classifyGoogleError(lastError, providerLabel, providerStatus);
   }
 
   const groundingMetadata = (
@@ -544,8 +572,8 @@ async function fetchGeminiGoogleSearchGrounding(params: {
       displayUrl: displayHost(web.uri),
       snippet:
         snippetByChunkIndex.get(i) ||
-        `Verified Google Search grounding source for "${query}".`,
-      source: 'Google Search (Grounded)',
+        `Grounded live web source for "${query}".`,
+      source: 'Google Search Grounding',
     });
   }
 
@@ -561,7 +589,7 @@ async function fetchGeminiGoogleSearchGrounding(params: {
     results,
     notice:
       results.length === 0
-        ? `Google Search Grounding returned a summary but no external web links for "${query}". Try a more specific search term.`
+        ? `Google Search Grounding returned a summary but no external links for "${query}". Try a more specific search term.`
         : null,
     providerStatus,
   };
@@ -596,28 +624,24 @@ export async function runDragonSearch(params: {
     };
   }
 
-  // 1. Image Search strictly requires official Google Programmable Search JSON API (searchType=image)
-  if (category === 'images') {
-    if (!cfg.hasCse) {
-      throw new DragonSearchError({
-        message:
-          'Google Image Search is not configured yet. Add GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX (with Image Search enabled) in Settings > Secrets. GREEN DRAGON does not silently fall back to non-Google providers.',
-        statusCode: 503,
-        code: 'GOOGLE_CONFIG_REQUIRED',
-        providerAttempted: 'Google Programmable Search Images API',
-        providerStatus,
-        setupSteps: [
-          'Create a Programmable Search Engine at programmablesearchengine.google.com and enable "Image search" + "Search the entire web".',
-          'Enable the Custom Search JSON API in Google Cloud Console and generate an API key.',
-          'Set GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX on the server via Settings > Secrets.',
-        ],
-      });
-    }
+  // 1. Primary Real-Time Web Search via Gemini API + Google Search Grounding (all categories)
+  if (category === 'images' && cfg.hasCse) {
     return fetchGoogleCustomSearch({
       apiKey: cfg.cseApiKey,
       cx: cfg.cseCx,
       query,
       category: 'images',
+      safeSearch,
+      page,
+      providerStatus,
+    });
+  }
+
+  if (ai) {
+    return fetchGeminiGoogleSearchGrounding({
+      ai,
+      query,
+      category,
       safeSearch,
       page,
       providerStatus,

@@ -59,7 +59,7 @@ export function SearchEngineManagerScreen({
           <div>
             <h1 className="font-display text-2xl font-bold text-zinc-50">Search Engine Manager</h1>
             <p className="text-xs text-zinc-400">
-              GREEN DRAGON Search is powered by Google Programmable Search by default
+              GREEN DRAGON Search uses real-time Gemini Google Search Grounding by default
             </p>
           </div>
         </div>
@@ -69,11 +69,10 @@ export function SearchEngineManagerScreen({
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <div>
               <p className="text-xs font-semibold text-zinc-100">
-                Google Programmable Search Active
+                Real-Time Google Search Grounding Active
               </p>
               <p className="mt-0.5 text-[11px] text-zinc-400">
-                Engine ID <span className="font-mono text-emerald-300">45e99645362094a08</span> ·
-                Integrated directly into GREEN DRAGON Search
+                Powered by Gemini API with live Google Search Grounding across the entire web
               </p>
             </div>
           </div>

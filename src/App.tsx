@@ -57,7 +57,6 @@ import {
   resolveInputToUrl,
   saveVaultState,
 } from './vault/storage';
-import { loadGoogleCseScript } from './utils/googleCse';
 
 function createTab(overrides: Partial<BrowserTab> = {}): BrowserTab {
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -155,11 +154,6 @@ export default function App() {
         }
       )
       .catch(() => {});
-  }, []);
-
-  // Pre-warm official Google Programmable Search script once per SPA session
-  useEffect(() => {
-    loadGoogleCseScript().catch(() => {});
   }, []);
 
   // Apply theme preset, accent color, language, and high-contrast attribute to root HTML element
