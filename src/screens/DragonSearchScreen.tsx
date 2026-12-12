@@ -4,6 +4,8 @@ import {
   Bookmark,
   BookmarkCheck,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
   Columns2,
@@ -44,7 +46,15 @@ interface DragonSearchResult {
   width?: number;
   height?: number;
   contextUrl?: string;
-  channelTitle?: string;
+  license?: string;
+}
+
+interface InstantAnswerCard {
+  heading: string;
+  summary: string;
+  source: string;
+  url: string;
+  imageUrl?: string;
 }
 
 interface DragonSearchResponse {
@@ -54,17 +64,10 @@ interface DragonSearchResponse {
   page: number;
   hasMore: boolean;
   providers: string[];
-  executedQueries?: string[];
   aiOverview: string | null;
+  instantAnswer?: InstantAnswerCard | null;
   results: DragonSearchResult[];
   notice: string | null;
-}
-
-interface SearchErrorState {
-  code: string;
-  heading: string;
-  message: string;
-  tips: string[];
 }
 
 interface DragonSearchScreenProps {
@@ -116,60 +119,17 @@ function formatDateShort(iso?: string): string | null {
   return parsed.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-function buildFriendlyError(
-  status: number,
-  payload: { code?: string; error?: string; setupSteps?: string[] }
-): SearchErrorState {
-  const code = payload.code || '';
-
-  if (status === 429 || code === 'GOOGLE_QUOTA_EXHAUSTED') {
-    return {
-      code: 'GOOGLE_QUOTA_EXHAUSTED',
-      heading: 'Search quota limit reached',
-      message:
-        'Live Google Search Grounding has temporarily hit the Gemini API rate or quota limit. Please wait a moment and try again, or check your Gemini API plan in Settings > Secrets.',
-      tips:
-        Array.isArray(payload.setupSteps) && payload.setupSteps.length > 0
-          ? payload.setupSteps
-          : [
-              'Wait 30–60 seconds and click Retry Search if you reached a per-minute limit.',
-              'Open Settings > Secrets to review your active Gemini API key plan or quota.',
-            ],
-    };
-  }
-
-  if (status === 403 || code === 'GOOGLE_AUTH_ERROR') {
-    return {
-      code: 'GOOGLE_AUTH_ERROR',
-      heading: 'Gemini API key needs attention',
-      message:
-        'The server could not authorize your Gemini API key for live Google Search Grounding. Please verify GEMINI_API_KEY in Settings > Secrets.',
-      tips:
-        Array.isArray(payload.setupSteps) && payload.setupSteps.length > 0
-          ? payload.setupSteps
-          : ['Check your GEMINI_API_KEY configuration in Settings > Secrets.'],
-    };
-  }
-
-  if (status === 503 || code === 'GOOGLE_CONFIG_REQUIRED') {
-    return {
-      code: 'GOOGLE_CONFIG_REQUIRED',
-      heading: 'Live search key not configured',
-      message:
-        'GEMINI_API_KEY is required on the server to power real-time web search with Google Search Grounding.',
-      tips: ['Add or select an active GEMINI_API_KEY in Settings > Secrets.'],
-    };
-  }
-
-  return {
-    code: code || 'SEARCH_UNAVAILABLE',
-    heading: 'Unable to complete live web search',
-    message:
-      payload.error && !/^HTTP\s+\d+/i.test(payload.error)
-        ? payload.error
-        : 'The live web search service could not respond right now. Please try your search again in a moment.',
-    tips: ['Click Retry Search to run the query again.'],
-  };
+function buildGoogleSearchFallbackUrl(
+  query: string,
+  category: SearchCategory,
+  safe: SafeSearchMode
+): string {
+  const params = new URLSearchParams({ q: query });
+  if (safe === 'strict') params.set('safe', 'active');
+  if (category === 'images') params.set('udm', '2');
+  if (category === 'videos') params.set('tbm', 'vid');
+  if (category === 'news') params.set('tbm', 'nws');
+  return `https://www.google.com/search?${params.toString()}`;
 }
 
 export function DragonSearchScreen({
@@ -192,11 +152,12 @@ export function DragonSearchScreen({
   const [inputValue, setInputValue] = useState(initialQuery);
   const [activeQuery, setActiveQuery] = useState(initialQuery.trim());
   const [category, setCategory] = useState<SearchCategory>(initialCategory);
+  const [page, setPage] = useState(1);
   const [execTick, setExecTick] = useState(0);
 
   const [data, setData] = useState<DragonSearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [searchError, setSearchError] = useState<SearchErrorState | null>(null);
+  const [networkError, setNetworkError] = useState<string | null>(null);
   const [overviewExpanded, setOverviewExpanded] = useState(true);
   const [bookmarkedUrls, setBookmarkedUrls] = useState<Record<string, boolean>>({});
 
@@ -213,6 +174,7 @@ export function DragonSearchScreen({
     setInputValue(trimmed);
     setActiveQuery(trimmed);
     setCategory(initialCategory);
+    setPage(1);
     if (trimmed) {
       setExecTick((t) => t + 1);
     }
@@ -229,55 +191,46 @@ export function DragonSearchScreen({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // Call server-side Gemini Google Search Grounding endpoint
+  // Fetch free keyless search results via GREEN DRAGON backend
   const executeSearch = useCallback(
     async (
       queryToRun: string,
       cat: SearchCategory,
       safe: SafeSearchMode,
+      pageNum: number,
       signal?: AbortSignal
     ) => {
       const cleaned = queryToRun.trim();
       if (!cleaned) {
         setData(null);
-        setSearchError(null);
+        setNetworkError(null);
         setLoading(false);
         return;
       }
 
       setLoading(true);
-      setSearchError(null);
+      setNetworkError(null);
       try {
         const params = new URLSearchParams({
           q: cleaned,
           category: cat,
           safe,
-          page: '1',
+          page: String(pageNum),
         });
         const resp = await fetch(`/api/search?${params.toString()}`, { signal });
-        const payload = (await resp.json().catch(() => ({}))) as Partial<DragonSearchResponse> & {
-          error?: string;
-          code?: string;
-          setupSteps?: string[];
-        };
-
         if (!resp.ok) {
-          setData(null);
-          setSearchError(buildFriendlyError(resp.status, payload));
-          return;
+          throw new Error('Could not load search results right now. Please try again.');
         }
-
-        setData(payload as DragonSearchResponse);
+        const payload = (await resp.json()) as DragonSearchResponse;
+        setData(payload);
       } catch (err) {
         if ((err as Error).name === 'AbortError') return;
         setData(null);
-        setSearchError({
-          code: 'NETWORK_ERROR',
-          heading: 'Connection interrupted',
-          message:
-            'Could not reach the GREEN DRAGON search service. Check your connection and try again.',
-          tips: ['Click Retry Search to run your query again.'],
-        });
+        setNetworkError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach GREEN DRAGON Search right now. Please try again.'
+        );
       } finally {
         setLoading(false);
       }
@@ -288,14 +241,14 @@ export function DragonSearchScreen({
   useEffect(() => {
     if (!activeQuery) {
       setData(null);
-      setSearchError(null);
+      setNetworkError(null);
       setLoading(false);
       return;
     }
     const controller = new AbortController();
-    void executeSearch(activeQuery, category, safeSearch, controller.signal);
+    void executeSearch(activeQuery, category, safeSearch, page, controller.signal);
     return () => controller.abort();
-  }, [activeQuery, category, safeSearch, execTick, executeSearch]);
+  }, [activeQuery, category, safeSearch, page, execTick, executeSearch]);
 
   const submitQuery = (nextQuery: string, nextCategory?: SearchCategory) => {
     const cleaned = nextQuery.trim();
@@ -304,6 +257,7 @@ export function DragonSearchScreen({
     setInputValue(cleaned);
     setActiveQuery(cleaned);
     if (nextCategory) setCategory(nextCategory);
+    setPage(1);
     setExecTick((t) => t + 1);
     setShowSuggestions(false);
     if (!isPrivate) {
@@ -365,6 +319,12 @@ export function DragonSearchScreen({
     setBookmarkedUrls((prev) => ({ ...prev, [item.url]: true }));
   };
 
+  const handlePageChange = (nextPage: number) => {
+    if (nextPage < 1 || nextPage > 5) return;
+    setPage(nextPage);
+    scrollTopRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const supportsVoice =
     typeof window !== 'undefined' &&
     Boolean(
@@ -372,13 +332,17 @@ export function DragonSearchScreen({
         (window as unknown as Record<string, unknown>).webkitSpeechRecognition
     );
 
+  const googleFallbackUrl = activeQuery
+    ? buildGoogleSearchFallbackUrl(activeQuery, category, safeSearch)
+    : 'https://www.google.com';
+
   return (
     <div
       ref={scrollTopRef}
       className="relative flex h-full w-full flex-col overflow-y-auto bg-[#030705] pb-24 text-zinc-100 lg:pb-10"
     >
       {/* Clean Sticky Search Header */}
-      <div className="sticky top-0 z-20 border-b border-emerald-500/15 bg-[#040907]/95 backdrop-blur-xl">
+      <div className="sticky top-0 z-20 border-b border-[#22c55e]/20 bg-[#040907]/95 backdrop-blur-xl">
         <div className="mx-auto w-full max-w-5xl px-4 pt-4 pb-2 sm:px-6">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
             {/* Compact Brand Mark */}
@@ -468,7 +432,7 @@ export function DragonSearchScreen({
                   {matchingHistory.map((item) => (
                     <div
                       key={item.id}
-                      className="flex items-center justify-between gap-2 border-b border-emerald-500/10 px-3.5 py-2.5 last:border-b-0 hover:bg-emerald-500/10"
+                      className="flex items-center justify-between gap-2 border-b border-[#22c55e]/10 px-3.5 py-2.5 last:border-b-0 hover:bg-[#22c55e]/10"
                     >
                       <button
                         type="button"
@@ -506,7 +470,10 @@ export function DragonSearchScreen({
                   <button
                     key={cat.id}
                     type="button"
-                    onClick={() => setCategory(cat.id)}
+                    onClick={() => {
+                      setCategory(cat.id);
+                      setPage(1);
+                    }}
                     className={`relative flex h-10 items-center gap-1.5 px-3.5 text-xs font-semibold transition-colors sm:text-sm ${
                       active ? 'text-[#00ff66]' : 'text-zinc-400 hover:text-zinc-200'
                     }`}
@@ -532,7 +499,10 @@ export function DragonSearchScreen({
                   <button
                     key={mode.id}
                     type="button"
-                    onClick={() => onChangeSafeSearch(mode.id)}
+                    onClick={() => {
+                      onChangeSafeSearch(mode.id);
+                      setPage(1);
+                    }}
                     className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
                       safeSearch === mode.id
                         ? 'bg-[#22c55e]/25 text-[#00ff66]'
@@ -555,14 +525,15 @@ export function DragonSearchScreen({
           <div className="mx-auto max-w-3xl space-y-6 pt-4">
             <div className="rounded-3xl border border-[#22c55e]/25 bg-[#07110a] p-6 shadow-xl shadow-black/60">
               <div className="flex items-center gap-2.5">
-                <Sparkles className="h-4 w-4 text-[#00ff66]" />
+                <Globe className="h-4 w-4 text-[#00ff66]" />
                 <h2 className="font-display text-lg font-bold text-zinc-50">
-                  GREEN DRAGON Real-Time Web Search
+                  GREEN DRAGON Web Search
                 </h2>
               </div>
               <p className="mt-2 text-sm leading-relaxed text-zinc-300">
-                Search the live web in real time with Gemini Google Search Grounding. Every source
-                card opens directly in GREEN DRAGON Browser with Shield protection active.
+                Fast, unlimited real-time search powered by Wikipedia, DuckDuckGo Instant Answer,
+                and Wikimedia Commons—no API keys or quota limits. Every link opens directly inside
+                GREEN DRAGON Browser with Shield active.
               </p>
             </div>
 
@@ -614,107 +585,106 @@ export function DragonSearchScreen({
           </div>
         )}
 
-        {/* Dark Neon-Green Loading Skeletons */}
+        {/* Loading Skeletons */}
         {loading && (
           <div className="space-y-4">
             <div className="flex items-center gap-2 text-xs text-[#22c55e]">
-              <Sparkles className="h-3.5 w-3.5 animate-pulse text-[#00ff66]" />
-              <span>Searching the live web for “{activeQuery}”...</span>
+              <Search className="h-3.5 w-3.5 animate-pulse text-[#00ff66]" />
+              <span>Searching for “{activeQuery}”...</span>
             </div>
-            <div className="rounded-2xl border border-[#22c55e]/20 bg-[#07110a] p-5">
-              <div className="h-3.5 w-44 animate-pulse rounded bg-[#22c55e]/20" />
-              <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-zinc-800/80" />
-              <div className="mt-2 h-3.5 w-5/6 animate-pulse rounded bg-zinc-900" />
-            </div>
-            <div className="space-y-3">
-              {Array.from({ length: 4 }).map((_, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-2xl border border-[#22c55e]/16 bg-[#07110a] p-4"
-                >
-                  <div className="h-3 w-48 animate-pulse rounded bg-[#22c55e]/20" />
-                  <div className="mt-2.5 h-5 w-3/4 animate-pulse rounded bg-zinc-800/80" />
-                  <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-zinc-900" />
-                  <div className="mt-1.5 h-3.5 w-2/3 animate-pulse rounded bg-zinc-900" />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Friendly Dark-UI Quota / Error Panel (Zero Raw HTTP Error Dumps) */}
-        {!loading && searchError && (
-          <div className="space-y-4 rounded-3xl border border-[#22c55e]/30 bg-[#07110a] p-5 shadow-xl shadow-black/70 sm:p-6">
-            <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-start">
-              <div className="flex items-start gap-3.5">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-500/10 text-amber-300">
-                  <AlertCircle className="h-5 w-5" />
-                </div>
-                <div>
-                  <h2 className="font-display text-base font-bold text-zinc-50">
-                    {searchError.heading}
-                  </h2>
-                  <p className="mt-1.5 text-sm leading-relaxed text-zinc-300">
-                    {searchError.message}
-                  </p>
-                </div>
+            {category === 'images' ? (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                {Array.from({ length: 8 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="aspect-[4/3] animate-pulse rounded-2xl border border-[#22c55e]/18 bg-[#07110a]"
+                  />
+                ))}
               </div>
-              <button
-                type="button"
-                onClick={() => void executeSearch(activeQuery, category, safeSearch)}
-                className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl border border-[#22c55e]/40 bg-[#22c55e]/15 px-4 text-xs font-semibold text-[#00ff66] transition-colors hover:bg-[#22c55e]/25"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Retry Search
-              </button>
-            </div>
-
-            {searchError.tips.length > 0 && (
-              <div className="rounded-2xl border border-[#22c55e]/18 bg-black/45 p-4">
-                <p className="text-[11px] font-semibold tracking-wider text-[#22c55e] uppercase">
-                  What you can do
-                </p>
-                <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-zinc-300">
-                  {searchError.tips.map((tip, idx) => (
-                    <li key={idx} className="flex items-start gap-2">
-                      <span className="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-[#00ff66]" />
-                      <span>{tip}</span>
-                    </li>
-                  ))}
-                </ul>
+            ) : (
+              <div className="space-y-3">
+                {Array.from({ length: 5 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-2xl border border-[#22c55e]/18 bg-[#07110a] p-4"
+                  >
+                    <div className="h-3 w-48 animate-pulse rounded bg-[#22c55e]/20" />
+                    <div className="mt-2.5 h-5 w-3/4 animate-pulse rounded bg-zinc-800/80" />
+                    <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-zinc-900" />
+                    <div className="mt-1.5 h-3.5 w-2/3 animate-pulse rounded bg-zinc-900" />
+                  </div>
+                ))}
               </div>
             )}
           </div>
         )}
 
-        {/* Live Grounded Web Search Results */}
-        {!loading && !searchError && data && (
+        {/* Simple Network Retry Banner (Only if offline/network error) */}
+        {!loading && networkError && (
+          <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#22c55e]/30 bg-[#07110a] p-5 sm:flex-row sm:items-center">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+              <div>
+                <p className="text-sm font-semibold text-zinc-100">Connection interrupted</p>
+                <p className="mt-0.5 text-xs text-zinc-400">{networkError}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void executeSearch(activeQuery, category, safeSearch, page)}
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#22c55e]/40 bg-[#22c55e]/15 px-4 text-xs font-semibold text-[#00ff66] hover:bg-[#22c55e]/25"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+              <a
+                href={googleFallbackUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#22c55e]/25 bg-black/50 px-4 text-xs font-semibold text-zinc-200 hover:border-[#00ff66] hover:text-[#00ff66]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open in Google Search
+              </a>
+            </div>
+          </div>
+        )}
+
+        {/* Live Search Results */}
+        {!loading && !networkError && data && (
           <div className="space-y-5">
             {/* Clean Attribution Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span>
                   <strong className="font-semibold text-zinc-100">{data.results.length}</strong>{' '}
-                  grounded web sources for{' '}
+                  results for{' '}
                   <strong className="font-semibold text-[#00ff66]">“{data.query}”</strong>
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="capitalize">{data.category}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-[#22c55e]">Gemini Google Search Grounding</span>
+                <span>Page {data.page}</span>
+                {data.providers.length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#22c55e]">{data.providers.join(' · ')}</span>
+                  </>
+                )}
               </div>
             </div>
 
-            {/* Concise Grounded Summary Card */}
-            {data.aiOverview && (
+            {/* Instant Summary Card (DuckDuckGo Instant Answer) */}
+            {(data.instantAnswer || data.aiOverview) && (
               <section className="rounded-2xl border border-[#22c55e]/30 bg-[#07110a] p-4 shadow-lg shadow-black/60 sm:p-5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-[#00ff66]" />
                     <h2 className="font-display text-sm font-semibold text-[#00ff66]">
-                      Web Summary
+                      {data.instantAnswer?.heading || 'Instant Summary'}
                     </h2>
-                    <span className="text-[11px] text-zinc-400">· Live Google Search Grounding</span>
+                    <span className="text-[11px] text-zinc-400">
+                      · {data.instantAnswer?.source || 'Instant Answer'}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -730,39 +700,86 @@ export function DragonSearchScreen({
                   </button>
                 </div>
                 {overviewExpanded && (
-                  <>
-                    <p className="mt-2.5 text-sm leading-relaxed text-zinc-200 whitespace-pre-line">
-                      {data.aiOverview}
-                    </p>
-                    {data.executedQueries && data.executedQueries.length > 0 && (
-                      <div className="mt-3.5 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
-                        <span>Related queries:</span>
-                        {data.executedQueries.map((eq) => (
-                          <button
-                            key={eq}
-                            type="button"
-                            onClick={() => submitQuery(eq)}
-                            className="rounded-lg border border-[#22c55e]/25 bg-black/50 px-2.5 py-1 text-[#4ade80] transition-colors hover:border-[#00ff66] hover:text-[#00ff66]"
-                          >
-                            {eq}
-                          </button>
-                        ))}
-                      </div>
+                  <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-start">
+                    {data.instantAnswer?.imageUrl && (
+                      <img
+                        src={data.instantAnswer.imageUrl}
+                        alt={data.instantAnswer.heading}
+                        loading="lazy"
+                        className="h-20 w-20 shrink-0 rounded-xl border border-[#22c55e]/25 bg-black object-cover"
+                      />
                     )}
-                  </>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm leading-relaxed text-zinc-200">
+                        {data.instantAnswer?.summary || data.aiOverview}
+                      </p>
+                      {data.instantAnswer?.url && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenResultUrl(data.instantAnswer!.url)}
+                          className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-[#22c55e] hover:text-[#00ff66] hover:underline"
+                        >
+                          <span>Read full entry on {data.instantAnswer.source}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )}
               </section>
             )}
 
-            {/* Honest Notice (if SafeSearch or no external chunks) */}
+            {/* Optional Empty / SafeSearch Notice */}
             {data.notice && (
               <div className="rounded-2xl border border-[#22c55e]/25 bg-[#07110a] px-4 py-3 text-xs leading-relaxed text-zinc-300">
                 {data.notice}
               </div>
             )}
 
-            {/* Clickable Grounded Web Source Result Cards */}
-            {data.results.length > 0 && (
+            {/* Image Grid Layout (Wikimedia Commons API) */}
+            {category === 'images' && data.results.length > 0 && (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                {data.results.map((item) => (
+                  <article
+                    key={item.id}
+                    className="group overflow-hidden rounded-2xl border border-[#22c55e]/20 bg-[#07110a] transition-all duration-150 hover:border-[#00ff66]/55"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenResultUrl(item.contextUrl || item.url)}
+                      className="block w-full text-left"
+                    >
+                      <div className="relative aspect-[4/3] w-full overflow-hidden bg-black">
+                        {item.thumbnailUrl ? (
+                          <img
+                            src={item.thumbnailUrl}
+                            alt={item.title}
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                            <ImageIcon className="h-7 w-7" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="p-3">
+                        <p className="line-clamp-2 text-xs font-semibold text-zinc-100 group-hover:text-[#00ff66]">
+                          {item.title}
+                        </p>
+                        <p className="mt-1 truncate text-[11px] text-zinc-400">
+                          {item.width && item.height ? `${item.width}×${item.height} · ` : ''}
+                          {item.license || item.source}
+                        </p>
+                      </div>
+                    </button>
+                  </article>
+                ))}
+              </div>
+            )}
+
+            {/* Web, Videos & News Clickable Result Cards */}
+            {category !== 'images' && data.results.length > 0 && (
               <div className="space-y-3">
                 {data.results.map((item) => {
                   const dateLabel = formatDateShort(item.publishedAt);
@@ -778,7 +795,7 @@ export function DragonSearchScreen({
                             <button
                               type="button"
                               onClick={() => onOpenResultUrl(item.contextUrl || item.url)}
-                              className="relative hidden aspect-video w-36 shrink-0 overflow-hidden rounded-xl border border-[#22c55e]/25 bg-black sm:block"
+                              className="relative hidden aspect-video w-32 shrink-0 overflow-hidden rounded-xl border border-[#22c55e]/25 bg-black sm:block"
                             >
                               <img
                                 src={item.thumbnailUrl}
@@ -796,6 +813,8 @@ export function DragonSearchScreen({
                               <span className="truncate font-mono text-[11px] text-[#22c55e]">
                                 {item.displayUrl}
                               </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[11px] text-zinc-400">{item.source}</span>
                               {dateLabel && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -813,7 +832,7 @@ export function DragonSearchScreen({
                               {item.title}
                             </button>
 
-                            {/* Grounded Snippet */}
+                            {/* Result Snippet */}
                             <p className="mt-1.5 line-clamp-3 text-sm leading-relaxed text-zinc-300">
                               {item.snippet}
                             </p>
@@ -868,6 +887,73 @@ export function DragonSearchScreen({
                 })}
               </div>
             )}
+
+            {/* Pagination Bar */}
+            {(data.hasMore || page > 1) && (
+              <nav
+                aria-label="Search results pagination"
+                className="flex items-center justify-center gap-2 pt-2"
+              >
+                <button
+                  type="button"
+                  disabled={page <= 1}
+                  onClick={() => handlePageChange(page - 1)}
+                  className="inline-flex h-10 items-center gap-1 rounded-xl border border-[#22c55e]/25 bg-[#07110a] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00ff66]/55 disabled:opacity-35"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  Previous
+                </button>
+                {[1, 2, 3, 4, 5].map((num) => {
+                  const disabled = num > page && !data.hasMore;
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => handlePageChange(num)}
+                      className={`flex h-10 w-10 items-center justify-center rounded-xl text-xs font-semibold tabular-nums transition-colors ${
+                        num === page
+                          ? 'border border-[#00ff66]/65 bg-[#22c55e]/25 text-[#00ff66]'
+                          : 'border border-[#22c55e]/20 bg-[#07110a] text-zinc-400 hover:text-zinc-100 disabled:opacity-30'
+                      }`}
+                    >
+                      {num}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  disabled={!data.hasMore || page >= 5}
+                  onClick={() => handlePageChange(page + 1)}
+                  className="inline-flex h-10 items-center gap-1 rounded-xl border border-[#22c55e]/25 bg-[#07110a] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-[#00ff66]/55 disabled:opacity-35"
+                >
+                  Next
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </nav>
+            )}
+
+            {/* Direct External "Open in Google Search" Fallback Card */}
+            <div className="flex flex-col items-center justify-between gap-3 rounded-2xl border border-[#22c55e]/25 bg-[#07110a] p-4 sm:flex-row sm:px-5">
+              <div className="text-center sm:text-left">
+                <p className="text-sm font-semibold text-zinc-100">
+                  Want full Google Search results for “{data.query}”?
+                </p>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Launch the query directly on Google Search in an external browser tab.
+                </p>
+              </div>
+              <a
+                href={googleFallbackUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-10 shrink-0 items-center gap-2 rounded-xl border border-[#00ff66]/50 bg-[#22c55e]/15 px-4 text-xs font-semibold text-[#00ff66] transition-all hover:bg-[#22c55e]/25 hover:shadow-[0_0_20px_-6px_rgba(0,255,102,0.5)]"
+              >
+                <Globe className="h-3.5 w-3.5" />
+                <span>Open in Google Search</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
           </div>
         )}
       </div>

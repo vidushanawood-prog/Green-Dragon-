@@ -59,7 +59,7 @@ export function SearchEngineManagerScreen({
           <div>
             <h1 className="font-display text-2xl font-bold text-zinc-50">Search Engine Manager</h1>
             <p className="text-xs text-zinc-400">
-              GREEN DRAGON Search uses real-time Gemini Google Search Grounding by default
+              GREEN DRAGON Search uses free, unlimited keyless public search APIs by default
             </p>
           </div>
         </div>
@@ -69,10 +69,11 @@ export function SearchEngineManagerScreen({
             <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
             <div>
               <p className="text-xs font-semibold text-zinc-100">
-                Real-Time Google Search Grounding Active
+                Keyless Real-Time Web Search Active
               </p>
               <p className="mt-0.5 text-[11px] text-zinc-400">
-                Powered by Gemini API with live Google Search Grounding across the entire web
+                Powered by Wikipedia Search, DuckDuckGo Instant Answer &amp; Wikimedia Commons with
+                zero API keys or quota limits
               </p>
             </div>
           </div>

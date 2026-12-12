@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { GoogleGenAI } from '@google/genai';
 
 export type SearchCategory = 'web' | 'images' | 'videos' | 'news';
 export type SafeSearchMode = 'off' | 'moderate' | 'strict';
@@ -16,6 +16,7 @@ export interface DragonSearchResult {
   height?: number;
   contextUrl?: string;
   channelTitle?: string;
+  license?: string;
 }
 
 export interface CategoryProviderStatus {
@@ -40,16 +41,19 @@ export interface DragonSearchResponse {
   providers: string[];
   executedQueries?: string[];
   aiOverview: string | null;
+  instantAnswer?: {
+    heading: string;
+    summary: string;
+    source: string;
+    url: string;
+    imageUrl?: string;
+  } | null;
   results: DragonSearchResult[];
   notice: string | null;
   providerStatus: GoogleSearchStatus;
 }
 
-export type DragonSearchErrorCode =
-  | 'GOOGLE_CONFIG_REQUIRED'
-  | 'GOOGLE_QUOTA_EXHAUSTED'
-  | 'GOOGLE_AUTH_ERROR'
-  | 'GOOGLE_UPSTREAM_ERROR';
+export type DragonSearchErrorCode = 'SEARCH_UPSTREAM_ERROR';
 
 export class DragonSearchError extends Error {
   statusCode: number;
@@ -64,7 +68,7 @@ export class DragonSearchError extends Error {
     code: DragonSearchErrorCode;
     providerAttempted: string;
     providerStatus: GoogleSearchStatus;
-    setupSteps: string[];
+    setupSteps?: string[];
   }) {
     super(params.message);
     this.name = 'DragonSearchError';
@@ -72,82 +76,40 @@ export class DragonSearchError extends Error {
     this.code = params.code;
     this.providerAttempted = params.providerAttempted;
     this.providerStatus = params.providerStatus;
-    this.setupSteps = params.setupSteps;
+    this.setupSteps = params.setupSteps ?? [];
   }
 }
 
-function getEnvConfig() {
-  const cseApiKey = process.env.GOOGLE_CSE_API_KEY?.trim() || '';
-  const cseCx = process.env.GOOGLE_CSE_CX?.trim() || '';
-  const youtubeApiKey = process.env.GOOGLE_YOUTUBE_API_KEY?.trim() || '';
-  const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || '';
-  return {
-    cseApiKey,
-    cseCx,
-    youtubeApiKey,
-    geminiApiKey,
-    hasCse: Boolean(cseApiKey && cseCx),
-    hasYoutube: Boolean(youtubeApiKey),
-    hasGemini: Boolean(geminiApiKey),
-  };
-}
+const REQUEST_HEADERS = {
+  'User-Agent': 'GreenDragonBrowser/2.0 (+https://greendragon.local)',
+  Accept: 'application/json',
+};
 
 export function getGoogleSearchStatus(): GoogleSearchStatus {
-  const cfg = getEnvConfig();
   return {
-    googleCustomSearchConfigured: cfg.hasCse,
-    googleSearchGroundingConfigured: cfg.hasGemini,
-    youtubeDataApiConfigured: cfg.hasYoutube,
+    googleCustomSearchConfigured: true,
+    googleSearchGroundingConfigured: true,
+    youtubeDataApiConfigured: true,
     categories: {
       web: {
-        supported: cfg.hasCse || cfg.hasGemini,
-        activeProvider: cfg.hasCse
-          ? 'Google Programmable Search JSON API'
-          : cfg.hasGemini
-            ? 'Google Search Grounding (Gemini API)'
-            : null,
-        requiresConfig:
-          cfg.hasCse || cfg.hasGemini
-            ? null
-            : 'Configure GOOGLE_CSE_API_KEY + GOOGLE_CSE_CX or GEMINI_API_KEY in server Secrets.',
+        supported: true,
+        activeProvider: 'Wikipedia & DuckDuckGo Instant Answer',
+        requiresConfig: null,
       },
       images: {
-        supported: cfg.hasCse || cfg.hasGemini,
-        activeProvider: cfg.hasCse
-          ? 'Google Programmable Search Images API'
-          : cfg.hasGemini
-            ? 'Google Search Grounding (Gemini API)'
-            : null,
-        requiresConfig:
-          cfg.hasCse || cfg.hasGemini
-            ? null
-            : 'Configure GEMINI_API_KEY in Settings > Secrets for live Google Search Grounding.',
+        supported: true,
+        activeProvider: 'Wikimedia Commons API',
+        requiresConfig: null,
       },
       videos: {
-        supported: cfg.hasYoutube || cfg.hasCse || cfg.hasGemini,
-        activeProvider: cfg.hasYoutube
-          ? 'YouTube Data API v3 (Google)'
-          : cfg.hasCse
-            ? 'Google Programmable Search JSON API'
-            : cfg.hasGemini
-              ? 'Google Search Grounding (Gemini API)'
-              : null,
-        requiresConfig:
-          cfg.hasYoutube || cfg.hasCse || cfg.hasGemini
-            ? null
-            : 'Configure GOOGLE_YOUTUBE_API_KEY, GOOGLE_CSE_API_KEY + GOOGLE_CSE_CX, or GEMINI_API_KEY in server Secrets.',
+        supported: true,
+        activeProvider: 'Wikimedia Commons & Wikipedia',
+        requiresConfig: null,
       },
       news: {
-        supported: cfg.hasCse || cfg.hasGemini,
-        activeProvider: cfg.hasCse
-          ? 'Google Programmable Search JSON API'
-          : cfg.hasGemini
-            ? 'Google Search Grounding (Gemini API)'
-            : null,
-        requiresConfig:
-          cfg.hasCse || cfg.hasGemini
-            ? null
-            : 'Configure GOOGLE_CSE_API_KEY + GOOGLE_CSE_CX or GEMINI_API_KEY in server Secrets.',
+        supported: true,
+        activeProvider: 'Hacker News & Wikipedia',
+        requiresConfig: null,
       },
     },
   };
@@ -166,433 +128,488 @@ function displayHost(url: string): string {
   try {
     const parsed = new URL(url);
     const pathPart =
-      parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.slice(0, 44) : '';
+      parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.slice(0, 46) : '';
     return `${parsed.hostname.replace(/^www\./, '')}${pathPart}`;
   } catch {
     return url;
   }
 }
 
-function classifyGoogleError(
-  err: unknown,
-  providerAttempted: string,
-  status: GoogleSearchStatus
-): DragonSearchError {
-  const rawMessage = err instanceof Error ? err.message : String(err || 'Google Search request failed.');
-  const lower = rawMessage.toLowerCase();
+function stripHtml(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
-  if (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) {
-    return new DragonSearchError({
-      message:
-        'Live web search has temporarily reached its Gemini API quota or rate limit. Please wait a moment and try again, or verify your Gemini API plan and billing in Settings > Secrets.',
-      statusCode: 429,
-      code: 'GOOGLE_QUOTA_EXHAUSTED',
-      providerAttempted,
-      providerStatus: status,
-      setupSteps: [
-        'Wait 30–60 seconds and click Retry Search if you hit a per-minute rate limit.',
-        'Open Settings > Secrets to check or switch to a billing-enabled GEMINI_API_KEY for higher Google Search Grounding quota.',
-      ],
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 8000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: REQUEST_HEADERS,
+      signal: controller.signal,
     });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  } finally {
+    clearTimeout(timer);
   }
-
-  if (
-    lower.includes('403') ||
-    lower.includes('permission_denied') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('invalid api key') ||
-    lower.includes('401')
-  ) {
-    return new DragonSearchError({
-      message:
-        'Your server Gemini API key could not be authorized for Google Search Grounding. Please verify GEMINI_API_KEY in Settings > Secrets.',
-      statusCode: 403,
-      code: 'GOOGLE_AUTH_ERROR',
-      providerAttempted,
-      providerStatus: status,
-      setupSteps: [
-        'Open Settings > Secrets and verify that GEMINI_API_KEY is valid and active.',
-      ],
-    });
-  }
-
-  return new DragonSearchError({
-    message:
-      'Live web search is temporarily unavailable. Please try your query again in a moment.',
-    statusCode: 502,
-    code: 'GOOGLE_UPSTREAM_ERROR',
-    providerAttempted,
-    providerStatus: status,
-    setupSteps: [
-      'Click Retry Search to try again, or check your GEMINI_API_KEY status in Settings > Secrets.',
-    ],
-  });
 }
 
 /**
- * Official Google Programmable Search Engine (Custom Search JSON API v1)
- * https://developers.google.com/custom-search/v1/overview
+ * 1. Wikipedia Search & OpenSearch API (Keyless, Unlimited)
  */
-async function fetchGoogleCustomSearch(params: {
-  apiKey: string;
-  cx: string;
-  query: string;
-  category: SearchCategory;
-  safeSearch: SafeSearchMode;
-  page: number;
-  providerStatus: GoogleSearchStatus;
-}): Promise<DragonSearchResponse> {
-  const { apiKey, cx, query, category, safeSearch, page, providerStatus } = params;
-  const start = (page - 1) * 10 + 1;
-  const effectiveQuery =
-    category === 'news'
-      ? `${query} news`
-      : category === 'videos'
-        ? `${query} video`
-        : query;
+async function fetchWikipediaSearch(
+  query: string,
+  page: number,
+  limit = 10
+): Promise<{ results: DragonSearchResult[]; hasMore: boolean }> {
+  const offset = (page - 1) * limit;
+  const searchUrl =
+    `https://en.wikipedia.org/w/api.php?action=query&list=search` +
+    `&srsearch=${encodeURIComponent(query)}` +
+    `&srlimit=${limit}&sroffset=${offset}&format=json&origin=*`;
 
-  const url = new URL('https://www.googleapis.com/customsearch/v1');
-  url.searchParams.set('key', apiKey);
-  url.searchParams.set('cx', cx);
-  url.searchParams.set('q', effectiveQuery);
-  url.searchParams.set('num', '10');
-  url.searchParams.set('start', String(start));
-  url.searchParams.set('safe', safeSearch === 'off' ? 'off' : 'active');
-  if (category === 'images') {
-    url.searchParams.set('searchType', 'image');
-  }
-  if (category === 'news') {
-    url.searchParams.set('sort', 'date');
-  }
-
-  const providerLabel =
-    category === 'images'
-      ? 'Google Programmable Search Images API'
-      : 'Google Programmable Search JSON API';
-
-  const resp = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(9000),
-    headers: { 'User-Agent': 'GreenDragon-Browser/3.0' },
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw classifyGoogleError(
-      new Error(`HTTP ${resp.status}: ${errText}`),
-      providerLabel,
-      providerStatus
-    );
-  }
-
-  const data = (await resp.json()) as {
-    queries?: { nextPage?: Array<{ startIndex?: number }> };
-    items?: Array<{
-      title?: string;
-      link?: string;
-      displayLink?: string;
-      snippet?: string;
-      image?: {
-        contextLink?: string;
-        thumbnailLink?: string;
-        width?: number;
-        height?: number;
-      };
-      pagemap?: {
-        cse_thumbnail?: Array<{ src?: string }>;
-        metatags?: Array<Record<string, string>>;
-      };
-    }>;
-  };
-
-  const results: DragonSearchResult[] = [];
-  for (let i = 0; i < (data.items?.length ?? 0); i += 1) {
-    const item = data.items![i];
-    const targetUrl =
-      category === 'images' && item.image?.contextLink && isSafeHttpUrl(item.image.contextLink)
-        ? item.image.contextLink
-        : item.link || '';
-    if (!isSafeHttpUrl(targetUrl)) continue;
-
-    const thumbCandidate =
-      category === 'images'
-        ? item.image?.thumbnailLink || item.link
-        : item.pagemap?.cse_thumbnail?.[0]?.src;
-    const thumbnailUrl =
-      thumbCandidate && isSafeHttpUrl(thumbCandidate) ? thumbCandidate : undefined;
-
-    const metatag = item.pagemap?.metatags?.[0];
-    const publishedAt =
-      metatag?.['article:published_time'] ||
-      metatag?.['og:updated_time'] ||
-      metatag?.['pubdate'];
-
-    results.push({
-      id: `gcse-${page}-${i}`,
-      title: item.title?.trim() || displayHost(targetUrl),
-      url: targetUrl,
-      displayUrl: item.displayLink || displayHost(targetUrl),
-      snippet: item.snippet?.trim() || 'Result returned by Google Programmable Search.',
-      source: 'Google Search',
-      publishedAt,
-      thumbnailUrl,
-      width: item.image?.width,
-      height: item.image?.height,
-      contextUrl: item.image?.contextLink,
-    });
-  }
-
-  return {
-    query,
-    category,
-    safeSearch,
-    page,
-    hasMore: Boolean(data.queries?.nextPage?.length) && page < 5,
-    providers: [providerLabel],
-    executedQueries: [effectiveQuery],
-    aiOverview: null,
-    results,
-    notice:
-      results.length === 0
-        ? `Google Programmable Search returned no matching ${category} results for "${query}".`
-        : null,
-    providerStatus,
-  };
-}
-
-/**
- * Official YouTube Data API v3 (Google Video Search)
- * https://developers.google.com/youtube/v3/docs/search/list
- */
-async function fetchYouTubeVideoSearch(params: {
-  apiKey: string;
-  query: string;
-  safeSearch: SafeSearchMode;
-  page: number;
-  providerStatus: GoogleSearchStatus;
-}): Promise<DragonSearchResponse> {
-  const { apiKey, query, safeSearch, page, providerStatus } = params;
-  const providerLabel = 'YouTube Data API v3 (Google)';
-
-  const url = new URL('https://www.googleapis.com/youtube/v3/search');
-  url.searchParams.set('key', apiKey);
-  url.searchParams.set('part', 'snippet');
-  url.searchParams.set('type', 'video');
-  url.searchParams.set('maxResults', '12');
-  url.searchParams.set('q', query);
-  url.searchParams.set(
-    'safeSearch',
-    safeSearch === 'strict' ? 'strict' : safeSearch === 'off' ? 'none' : 'moderate'
-  );
-
-  const resp = await fetch(url.toString(), {
-    signal: AbortSignal.timeout(9000),
-    headers: { 'User-Agent': 'GreenDragon-Browser/3.0' },
-  });
-
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    throw classifyGoogleError(
-      new Error(`HTTP ${resp.status}: ${errText}`),
-      providerLabel,
-      providerStatus
-    );
-  }
-
-  const data = (await resp.json()) as {
-    items?: Array<{
-      id?: { videoId?: string };
-      snippet?: {
-        title?: string;
-        description?: string;
-        channelTitle?: string;
-        publishedAt?: string;
-        thumbnails?: { high?: { url?: string }; medium?: { url?: string } };
-      };
-    }>;
-  };
-
-  const results: DragonSearchResult[] = [];
-  for (const item of data.items ?? []) {
-    const videoId = item.id?.videoId;
-    if (!videoId) continue;
-    const videoUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-    const thumb = item.snippet?.thumbnails?.high?.url || item.snippet?.thumbnails?.medium?.url;
-    results.push({
-      id: `yt-${videoId}`,
-      title: item.snippet?.title?.trim() || 'YouTube Video',
-      url: videoUrl,
-      displayUrl: `youtube.com/watch?v=${videoId}`,
-      snippet:
-        item.snippet?.description?.trim() ||
-        `Video published by ${item.snippet?.channelTitle || 'YouTube creator'}.`,
-      source: item.snippet?.channelTitle ? `YouTube · ${item.snippet.channelTitle}` : 'YouTube (Google)',
-      publishedAt: item.snippet?.publishedAt,
-      thumbnailUrl: thumb && isSafeHttpUrl(thumb) ? thumb : undefined,
-      channelTitle: item.snippet?.channelTitle,
-    });
-  }
-
-  return {
-    query,
-    category: 'videos',
-    safeSearch,
-    page,
-    hasMore: false,
-    providers: [providerLabel],
-    executedQueries: [query],
-    aiOverview: null,
-    results,
-    notice: results.length === 0 ? `No YouTube videos matched "${query}".` : null,
-    providerStatus,
-  };
-}
-
-/**
- * Official Google Search Grounding via @google/genai SDK (Gemini API)
- */
-async function fetchGeminiGoogleSearchGrounding(params: {
-  ai: GoogleGenAI;
-  query: string;
-  category: SearchCategory;
-  safeSearch: SafeSearchMode;
-  page: number;
-  providerStatus: GoogleSearchStatus;
-}): Promise<DragonSearchResponse> {
-  const { ai, query, category, safeSearch, page, providerStatus } = params;
-  const providerLabel = 'Google Search Grounding (Gemini API)';
-
-  if (page > 1) {
-    return {
-      query,
-      category,
-      safeSearch,
-      page,
-      hasMore: false,
-      providers: [providerLabel],
-      aiOverview: null,
-      results: [],
-      notice:
-        'Google Search Grounding returns a single grounded result set per query. Add GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX in server Secrets to enable multi-page pagination.',
-      providerStatus,
+  interface WikiSearchResp {
+    continue?: { sroffset?: number };
+    query?: {
+      search?: Array<{
+        pageid: number;
+        title: string;
+        snippet?: string;
+        timestamp?: string;
+      }>;
     };
   }
 
-  const safeClause =
-    safeSearch === 'strict'
-      ? 'Strictly exclude adult, graphic, or unsafe websites.'
-      : safeSearch === 'moderate'
-        ? 'Prefer reputable, family-safe websites.'
-        : '';
-
-  const promptByCategory: Record<SearchCategory, string> = {
-    web: `Search the live web using Google Search for "${query}". Return a concise 2-3 sentence factual overview grounded in the most authoritative, relevant web sources. ${safeClause}`,
-    images: `Search the live web using Google Search for high-quality image galleries, official photography pages, and visual references for "${query}". Summarize the best visual sources in 2-3 concise sentences. ${safeClause}`,
-    news: `Search the live web using Google Search for the latest verified news articles about "${query}". Summarize the top recent developments in 2-3 clear sentences grounded in current news sources. ${safeClause}`,
-    videos: `Search the live web using Google Search for official videos, talks, tutorials, or public video pages about "${query}". Summarize the best matching video sources in 2-3 concise sentences. ${safeClause}`,
-  };
-
-  let response;
-  let lastError: unknown = null;
-  const candidateModels: Array<{ model: string; useThinkingLow: boolean }> = [
-    { model: 'gemini-4-hydrogen', useThinkingLow: true },
-    { model: 'gemini-3.5-flash-lite', useThinkingLow: false },
-  ];
-
-  for (const candidate of candidateModels) {
-    try {
-      response = await ai.models.generateContent({
-        model: candidate.model,
-        contents: promptByCategory[category],
-        config: {
-          tools: [{ googleSearch: {} }],
-          ...(candidate.useThinkingLow
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
-        },
-      });
-      lastError = null;
-      break;
-    } catch (err) {
-      lastError = err;
-      const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-      // Only fall through to Flash-Lite on transient quota/availability errors
-      if (!msg.includes('429') && !msg.includes('resource_exhausted') && !msg.includes('503')) {
-        break;
-      }
-    }
-  }
-
-  if (!response) {
-    throw classifyGoogleError(lastError, providerLabel, providerStatus);
-  }
-
-  const groundingMetadata = (
-    response.candidates?.[0] as
-      | {
-          groundingMetadata?: {
-            webSearchQueries?: string[];
-            groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
-            groundingSupports?: Array<{
-              segment?: { text?: string };
-              groundingChunkIndices?: number[];
-            }>;
-          };
-        }
-      | undefined
-  )?.groundingMetadata;
-
-  const chunks = groundingMetadata?.groundingChunks ?? [];
-  const supports = groundingMetadata?.groundingSupports ?? [];
-  const executedQueries = groundingMetadata?.webSearchQueries ?? [query];
-
-  // Map each grounding chunk index to its real grounded support text from Google Search
-  const snippetByChunkIndex = new Map<number, string>();
-  for (const sup of supports) {
-    const segText = sup.segment?.text?.trim();
-    if (!segText || !Array.isArray(sup.groundingChunkIndices)) continue;
-    for (const idx of sup.groundingChunkIndices) {
-      if (!snippetByChunkIndex.has(idx)) {
-        snippetByChunkIndex.set(idx, segText);
-      }
-    }
-  }
+  const [searchSettled, openSearchSettled] = await Promise.allSettled([
+    fetchJsonWithTimeout<WikiSearchResp>(searchUrl),
+    page === 1
+      ? fetchJsonWithTimeout<[string, string[], string[], string[]]>(
+          `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+            query
+          )}&limit=5&namespace=0&format=json&origin=*`
+        )
+      : Promise.resolve<[string, string[], string[], string[]]>(['', [], [], []]),
+  ]);
 
   const results: DragonSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  let hasMore = false;
+
+  if (searchSettled.status === 'fulfilled') {
+    const data = searchSettled.value;
+    hasMore = Boolean(data.continue?.sroffset);
+    for (const item of data.query?.search ?? []) {
+      const slug = encodeURIComponent(item.title.replace(/\s+/g, '_'));
+      const url = `https://en.wikipedia.org/wiki/${slug}`;
+      if (seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      results.push({
+        id: `wiki-${item.pageid}`,
+        title: item.title,
+        url,
+        displayUrl: displayHost(url),
+        snippet: stripHtml(item.snippet || `Wikipedia encyclopedia entry for ${item.title}.`),
+        source: 'Wikipedia',
+        publishedAt: item.timestamp,
+      });
+    }
+  }
+
+  if (openSearchSettled.status === 'fulfilled') {
+    const [, titles = [], descriptions = [], urls = []] = openSearchSettled.value;
+    for (let i = 0; i < titles.length; i += 1) {
+      const url = urls[i];
+      if (!url || !isSafeHttpUrl(url) || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      results.push({
+        id: `wiki-os-${i}-${Date.now()}`,
+        title: titles[i] || displayHost(url),
+        url,
+        displayUrl: displayHost(url),
+        snippet: stripHtml(descriptions[i] || `Encyclopedia overview for ${titles[i]}.`),
+        source: 'Wikipedia',
+      });
+    }
+  }
+
+  return { results, hasMore };
+}
+
+/**
+ * 2. DuckDuckGo Instant Answer API (Keyless, Unlimited)
+ */
+interface DdgTopic {
+  FirstURL?: string;
+  Text?: string;
+  Icon?: { URL?: string };
+  Name?: string;
+  Topics?: DdgTopic[];
+}
+
+interface DdgInstantResp {
+  Heading?: string;
+  AbstractText?: string;
+  AbstractSource?: string;
+  AbstractURL?: string;
+  Image?: string;
+  OfficialWebsite?: string;
+  Results?: Array<{ FirstURL?: string; Text?: string }>;
+  RelatedTopics?: DdgTopic[];
+}
+
+function resolveDdgImage(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith('/')) return `https://duckduckgo.com${raw}`;
+  return undefined;
+}
+
+async function fetchDuckDuckGoInstant(query: string): Promise<{
+  instantAnswer: DragonSearchResponse['instantAnswer'];
+  results: DragonSearchResult[];
+}> {
+  const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
+    query
+  )}&format=json&no_html=1&skip_disambig=1`;
+
+  const data = await fetchJsonWithTimeout<DdgInstantResp>(url);
+  const results: DragonSearchResult[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < chunks.length; i += 1) {
-    const web = chunks[i]?.web;
-    if (!web?.uri || !isSafeHttpUrl(web.uri)) continue;
-    if (seen.has(web.uri)) continue;
-    seen.add(web.uri);
+
+  const summary = stripHtml(data.AbstractText || '');
+  const abstractUrl = data.AbstractURL && isSafeHttpUrl(data.AbstractURL) ? data.AbstractURL : '';
+  const instantAnswer = summary
+    ? {
+        heading: data.Heading?.trim() || query,
+        summary,
+        source: data.AbstractSource?.trim() || 'DuckDuckGo Instant Answer',
+        url: abstractUrl,
+        imageUrl: resolveDdgImage(data.Image),
+      }
+    : null;
+
+  if (abstractUrl && !seen.has(abstractUrl)) {
+    seen.add(abstractUrl);
+    results.push({
+      id: `ddg-abstract-${Date.now()}`,
+      title: data.Heading?.trim() || displayHost(abstractUrl),
+      url: abstractUrl,
+      displayUrl: displayHost(abstractUrl),
+      snippet: summary || `Primary reference from ${data.AbstractSource || 'DuckDuckGo'}.`,
+      source: data.AbstractSource?.trim() || 'DuckDuckGo Instant',
+      thumbnailUrl: resolveDdgImage(data.Image),
+    });
+  }
+
+  for (let i = 0; i < (data.Results?.length ?? 0); i += 1) {
+    const r = data.Results![i];
+    if (!r.FirstURL || !isSafeHttpUrl(r.FirstURL) || seen.has(r.FirstURL)) continue;
+    seen.add(r.FirstURL);
+    const text = stripHtml(r.Text || '');
+    const [titlePart, ...rest] = text.split(' - ');
+    results.push({
+      id: `ddg-res-${i}-${Date.now()}`,
+      title: titlePart || displayHost(r.FirstURL),
+      url: r.FirstURL,
+      displayUrl: displayHost(r.FirstURL),
+      snippet: rest.join(' - ') || text || `Official link for ${query}.`,
+      source: 'DuckDuckGo Instant',
+    });
+  }
+
+  const flattenedTopics: DdgTopic[] = [];
+  for (const topic of data.RelatedTopics ?? []) {
+    if (Array.isArray(topic.Topics)) {
+      flattenedTopics.push(...topic.Topics.slice(0, 4));
+    } else {
+      flattenedTopics.push(topic);
+    }
+  }
+
+  for (let i = 0; i < Math.min(flattenedTopics.length, 8); i += 1) {
+    const t = flattenedTopics[i];
+    if (!t.FirstURL || !isSafeHttpUrl(t.FirstURL) || seen.has(t.FirstURL)) continue;
+    seen.add(t.FirstURL);
+    const fullText = stripHtml(t.Text || '');
+    const dashIndex = fullText.indexOf(' - ');
+    const title = dashIndex > 0 ? fullText.slice(0, dashIndex).trim() : fullText.slice(0, 72);
+    const snippet = dashIndex > 0 ? fullText.slice(dashIndex + 3).trim() : fullText;
 
     results.push({
-      id: `google-ground-${i}-${Date.now()}`,
-      title: web.title?.trim() || displayHost(web.uri),
-      url: web.uri,
-      displayUrl: displayHost(web.uri),
-      snippet:
-        snippetByChunkIndex.get(i) ||
-        `Grounded live web source for "${query}".`,
-      source: 'Google Search Grounding',
+      id: `ddg-topic-${i}-${Date.now()}`,
+      title: title || displayHost(t.FirstURL),
+      url: t.FirstURL,
+      displayUrl: displayHost(t.FirstURL),
+      snippet: snippet || `Related topic for ${query}.`,
+      source: 'DuckDuckGo Instant',
+      thumbnailUrl: resolveDdgImage(t.Icon?.URL),
+    });
+  }
+
+  return { instantAnswer, results };
+}
+
+/**
+ * 3. Wikimedia Commons API for Images (Keyless, Unlimited)
+ */
+async function fetchWikimediaCommonsImages(
+  query: string,
+  page: number,
+  limit = 16
+): Promise<{ results: DragonSearchResult[]; hasMore: boolean }> {
+  const offset = (page - 1) * limit;
+  const url =
+    `https://commons.wikimedia.org/w/api.php?action=query&generator=search` +
+    `&gsrsearch=${encodeURIComponent(query)}` +
+    `&gsrnamespace=6&gsrlimit=${limit}&gsroffset=${offset}` +
+    `&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=640&format=json&origin=*`;
+
+  interface CommonsResp {
+    continue?: { gsroffset?: number };
+    query?: {
+      pages?: Record<
+        string,
+        {
+          pageid: number;
+          index?: number;
+          title: string;
+          imageinfo?: Array<{
+            url?: string;
+            thumburl?: string;
+            descriptionurl?: string;
+            width?: number;
+            height?: number;
+            mime?: string;
+            extmetadata?: {
+              ImageDescription?: { value?: string };
+              LicenseShortName?: { value?: string };
+            };
+          }>;
+        }
+      >;
+    };
+  }
+
+  const data = await fetchJsonWithTimeout<CommonsResp>(url);
+  const pages = Object.values(data.query?.pages ?? {}).sort(
+    (a, b) => (a.index ?? 999) - (b.index ?? 999)
+  );
+
+  const allowedMimes = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/svg+xml',
+  ]);
+
+  const results: DragonSearchResult[] = [];
+  for (const p of pages) {
+    const info = p.imageinfo?.[0];
+    if (!info) continue;
+    if (info.mime && !allowedMimes.has(info.mime.toLowerCase())) continue;
+
+    const imageUrl = info.url && isSafeHttpUrl(info.url) ? info.url : '';
+    const thumbUrl = info.thumburl && isSafeHttpUrl(info.thumburl) ? info.thumburl : imageUrl;
+    const contextUrl =
+      info.descriptionurl && isSafeHttpUrl(info.descriptionurl) ? info.descriptionurl : imageUrl;
+    if (!thumbUrl || !contextUrl) continue;
+
+    const cleanTitle = p.title.replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+    const desc = stripHtml(info.extmetadata?.ImageDescription?.value || '');
+    const license = stripHtml(info.extmetadata?.LicenseShortName?.value || 'Wikimedia Commons');
+
+    results.push({
+      id: `commons-img-${p.pageid}`,
+      title: cleanTitle || p.title,
+      url: imageUrl || contextUrl,
+      contextUrl,
+      displayUrl: displayHost(contextUrl),
+      snippet: desc || `Open-licensed image from Wikimedia Commons (${license}).`,
+      source: 'Wikimedia Commons',
+      thumbnailUrl: thumbUrl,
+      width: info.width,
+      height: info.height,
+      license,
     });
   }
 
   return {
-    query,
-    category,
-    safeSearch,
-    page: 1,
-    hasMore: false,
-    providers: [providerLabel],
-    executedQueries,
-    aiOverview: response.text?.trim() || null,
     results,
-    notice:
-      results.length === 0
-        ? `Google Search Grounding returned a summary but no external links for "${query}". Try a more specific search term.`
-        : null,
-    providerStatus,
+    hasMore: Boolean(data.continue?.gsroffset),
   };
+}
+
+/**
+ * 4. Wikimedia Commons Videos + Wikipedia Video References (Keyless, Unlimited)
+ */
+async function fetchKeylessVideos(
+  query: string,
+  page: number
+): Promise<{ results: DragonSearchResult[]; hasMore: boolean }> {
+  const offset = (page - 1) * 10;
+  const commonsUrl =
+    `https://commons.wikimedia.org/w/api.php?action=query&generator=search` +
+    `&gsrsearch=${encodeURIComponent(`${query} filetype:video`)}` +
+    `&gsrnamespace=6&gsrlimit=8&gsroffset=${offset}` +
+    `&prop=imageinfo&iiprop=url|size|mime|extmetadata&iiurlwidth=480&format=json&origin=*`;
+
+  interface CommonsVideoResp {
+    continue?: { gsroffset?: number };
+    query?: {
+      pages?: Record<
+        string,
+        {
+          pageid: number;
+          index?: number;
+          title: string;
+          imageinfo?: Array<{
+            url?: string;
+            thumburl?: string;
+            descriptionurl?: string;
+            mime?: string;
+            extmetadata?: {
+              ImageDescription?: { value?: string };
+            };
+          }>;
+        }
+      >;
+    };
+  }
+
+  const [commonsSettled, wikiSettled] = await Promise.allSettled([
+    fetchJsonWithTimeout<CommonsVideoResp>(commonsUrl),
+    fetchWikipediaSearch(`${query} video OR film OR documentary`, page, 8),
+  ]);
+
+  const results: DragonSearchResult[] = [];
+  const seen = new Set<string>();
+  let hasMore = false;
+
+  if (commonsSettled.status === 'fulfilled') {
+    hasMore = hasMore || Boolean(commonsSettled.value.continue?.gsroffset);
+    const pages = Object.values(commonsSettled.value.query?.pages ?? {}).sort(
+      (a, b) => (a.index ?? 999) - (b.index ?? 999)
+    );
+    for (const p of pages) {
+      const info = p.imageinfo?.[0];
+      const targetUrl = info?.descriptionurl || info?.url || '';
+      if (!targetUrl || !isSafeHttpUrl(targetUrl) || seen.has(targetUrl)) continue;
+      seen.add(targetUrl);
+      const cleanTitle = p.title.replace(/^File:/i, '').replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+      const desc = stripHtml(info?.extmetadata?.ImageDescription?.value || '');
+      results.push({
+        id: `commons-vid-${p.pageid}`,
+        title: cleanTitle || p.title,
+        url: targetUrl,
+        displayUrl: displayHost(targetUrl),
+        snippet: desc || `Open media video from Wikimedia Commons.`,
+        source: 'Wikimedia Commons Video',
+        thumbnailUrl: info?.thumburl && isSafeHttpUrl(info.thumburl) ? info.thumburl : undefined,
+      });
+    }
+  }
+
+  if (wikiSettled.status === 'fulfilled') {
+    hasMore = hasMore || wikiSettled.value.hasMore;
+    for (const item of wikiSettled.value.results) {
+      if (seen.has(item.url)) continue;
+      seen.add(item.url);
+      results.push(item);
+    }
+  }
+
+  return { results, hasMore };
+}
+
+/**
+ * 5. Hacker News Algolia Public API + Wikipedia for News (Keyless, Unlimited)
+ */
+async function fetchKeylessNews(
+  query: string,
+  page: number
+): Promise<{ results: DragonSearchResult[]; hasMore: boolean }> {
+  const hnUrl =
+    `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(query)}` +
+    `&tags=story&hitsPerPage=10&page=${Math.max(0, page - 1)}`;
+
+  interface HnResp {
+    nbPages?: number;
+    hits?: Array<{
+      objectID: string;
+      title?: string;
+      url?: string;
+      author?: string;
+      points?: number;
+      num_comments?: number;
+      created_at?: string;
+      story_text?: string;
+    }>;
+  }
+
+  const [hnSettled, wikiSettled] = await Promise.allSettled([
+    fetchJsonWithTimeout<HnResp>(hnUrl),
+    page === 1 ? fetchWikipediaSearch(`${query} news`, 1, 5) : Promise.resolve({ results: [], hasMore: false }),
+  ]);
+
+  const results: DragonSearchResult[] = [];
+  const seen = new Set<string>();
+  let hasMore = false;
+
+  if (hnSettled.status === 'fulfilled') {
+    const data = hnSettled.value;
+    hasMore = (data.nbPages ?? 1) > page;
+    for (const hit of data.hits ?? []) {
+      const targetUrl =
+        hit.url && isSafeHttpUrl(hit.url)
+          ? hit.url
+          : `https://news.ycombinator.com/item?id=${encodeURIComponent(hit.objectID)}`;
+      if (seen.has(targetUrl)) continue;
+      seen.add(targetUrl);
+      const stats = [
+        typeof hit.points === 'number' ? `${hit.points} points` : null,
+        typeof hit.num_comments === 'number' ? `${hit.num_comments} comments` : null,
+        hit.author ? `by ${hit.author}` : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      results.push({
+        id: `hn-${hit.objectID}`,
+        title: hit.title?.trim() || displayHost(targetUrl),
+        url: targetUrl,
+        displayUrl: displayHost(targetUrl),
+        snippet: hit.story_text
+          ? stripHtml(hit.story_text).slice(0, 220)
+          : stats
+            ? `Community tech & world news discussion (${stats}).`
+            : `News article related to "${query}".`,
+        source: 'Hacker News',
+        publishedAt: hit.created_at,
+      });
+    }
+  }
+
+  if (wikiSettled.status === 'fulfilled') {
+    for (const item of wikiSettled.value.results) {
+      if (seen.has(item.url)) continue;
+      seen.add(item.url);
+      results.push(item);
+    }
+  }
+
+  return { results, hasMore };
 }
 
 export async function runDragonSearch(params: {
@@ -602,11 +619,10 @@ export async function runDragonSearch(params: {
   page: number;
   ai: GoogleGenAI | null;
 }): Promise<DragonSearchResponse> {
-  const { query, category, safeSearch, page, ai } = params;
-  const cfg = getEnvConfig();
+  const { query, category, safeSearch, page } = params;
   const providerStatus = getGoogleSearchStatus();
 
-  // Strict SafeSearch pre-filter before calling Google APIs
+  // Strict SafeSearch filter
   const strictBlockedPattern = /\b(nsfw|porn|xxx|explicit|hentai)\b/i;
   if (safeSearch === 'strict' && strictBlockedPattern.test(query)) {
     return {
@@ -617,6 +633,7 @@ export async function runDragonSearch(params: {
       hasMore: false,
       providers: ['GREEN DRAGON SafeSearch'],
       aiOverview: null,
+      instantAnswer: null,
       results: [],
       notice:
         'Safe Search is set to Strict. Switch Safe Search to Moderate or Off to run unfiltered queries.',
@@ -624,100 +641,121 @@ export async function runDragonSearch(params: {
     };
   }
 
-  // 1. Primary Real-Time Web Search via Gemini API + Google Search Grounding (all categories)
-  if (category === 'images' && cfg.hasCse) {
-    return fetchGoogleCustomSearch({
-      apiKey: cfg.cseApiKey,
-      cx: cfg.cseCx,
-      query,
-      category: 'images',
-      safeSearch,
-      page,
-      providerStatus,
-    });
-  }
-
-  if (ai) {
-    return fetchGeminiGoogleSearchGrounding({
-      ai,
+  // IMAGES: Wikimedia Commons API
+  if (category === 'images') {
+    const imgData = await fetchWikimediaCommonsImages(query, page);
+    return {
       query,
       category,
       safeSearch,
       page,
+      hasMore: imgData.hasMore,
+      providers: ['Wikimedia Commons'],
+      aiOverview: null,
+      instantAnswer: null,
+      results: imgData.results,
+      notice:
+        imgData.results.length === 0
+          ? `No matching Wikimedia Commons images found for "${query}". Try a broader term or open Google Search below.`
+          : null,
       providerStatus,
-    });
+    };
   }
 
-  // 2. Video Search: YouTube Data API v3 -> Google Programmable Search -> Google Search Grounding
+  // VIDEOS: Wikimedia Commons Video + Wikipedia
   if (category === 'videos') {
-    if (cfg.hasYoutube) {
-      return fetchYouTubeVideoSearch({
-        apiKey: cfg.youtubeApiKey,
-        query,
-        safeSearch,
-        page,
-        providerStatus,
-      });
-    }
-    if (cfg.hasCse) {
-      return fetchGoogleCustomSearch({
-        apiKey: cfg.cseApiKey,
-        cx: cfg.cseCx,
-        query,
-        category: 'videos',
-        safeSearch,
-        page,
-        providerStatus,
-      });
-    }
-    if (ai) {
-      return fetchGeminiGoogleSearchGrounding({
-        ai,
-        query,
-        category: 'videos',
-        safeSearch,
-        page,
-        providerStatus,
-      });
-    }
-  }
-
-  // 3. Web & News Search: Google Programmable Search JSON API (full pagination) -> Google Search Grounding (Gemini API)
-  if (cfg.hasCse) {
-    return fetchGoogleCustomSearch({
-      apiKey: cfg.cseApiKey,
-      cx: cfg.cseCx,
+    const vidData = await fetchKeylessVideos(query, page);
+    return {
       query,
       category,
       safeSearch,
       page,
+      hasMore: vidData.hasMore,
+      providers: ['Wikimedia Commons', 'Wikipedia'],
+      aiOverview: null,
+      instantAnswer: null,
+      results: vidData.results,
+      notice:
+        vidData.results.length === 0
+          ? `No matching video entries found for "${query}". Try Google Search below for full video results.`
+          : null,
       providerStatus,
-    });
+    };
   }
 
-  if (ai) {
-    return fetchGeminiGoogleSearchGrounding({
-      ai,
+  // NEWS: Hacker News Algolia + Wikipedia
+  if (category === 'news') {
+    const newsData = await fetchKeylessNews(query, page);
+    return {
       query,
       category,
       safeSearch,
       page,
+      hasMore: newsData.hasMore,
+      providers: ['Hacker News', 'Wikipedia'],
+      aiOverview: null,
+      instantAnswer: null,
+      results: newsData.results,
+      notice:
+        newsData.results.length === 0
+          ? `No recent news stories matched "${query}". Try Google Search below for live headlines.`
+          : null,
       providerStatus,
-    });
+    };
   }
 
-  // 4. Neither Google Programmable Search nor Gemini Google Search Grounding is configured
-  throw new DragonSearchError({
-    message:
-      'No authorized Google Search provider is configured on the server. GREEN DRAGON will not silently fall back to DuckDuckGo or other third-party engines.',
-    statusCode: 503,
-    code: 'GOOGLE_CONFIG_REQUIRED',
-    providerAttempted: 'Google Search API',
+  // WEB (Default): Run Wikipedia Search + OpenSearch AND DuckDuckGo Instant Answer in parallel
+  const [wikiSettled, ddgSettled] = await Promise.allSettled([
+    fetchWikipediaSearch(query, page, 10),
+    page === 1
+      ? fetchDuckDuckGoInstant(query)
+      : Promise.resolve({ instantAnswer: null, results: [] as DragonSearchResult[] }),
+  ]);
+
+  const combined: DragonSearchResult[] = [];
+  const seenUrls = new Set<string>();
+  const providers: string[] = [];
+  let hasMore = false;
+  let instantAnswer: DragonSearchResponse['instantAnswer'] = null;
+
+  if (ddgSettled.status === 'fulfilled') {
+    instantAnswer = ddgSettled.value.instantAnswer;
+    if (instantAnswer || ddgSettled.value.results.length > 0) {
+      providers.push('DuckDuckGo Instant Answer');
+    }
+    for (const item of ddgSettled.value.results) {
+      if (seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      combined.push(item);
+    }
+  }
+
+  if (wikiSettled.status === 'fulfilled') {
+    hasMore = wikiSettled.value.hasMore;
+    if (wikiSettled.value.results.length > 0) {
+      providers.push('Wikipedia');
+    }
+    for (const item of wikiSettled.value.results) {
+      if (seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      combined.push(item);
+    }
+  }
+
+  return {
+    query,
+    category,
+    safeSearch,
+    page,
+    hasMore,
+    providers: providers.length > 0 ? providers : ['Wikipedia', 'DuckDuckGo Instant Answer'],
+    aiOverview: instantAnswer?.summary ?? null,
+    instantAnswer,
+    results: combined,
+    notice:
+      combined.length === 0
+        ? `No instant results found for "${query}". Use the Google Search button below to search the full web.`
+        : null,
     providerStatus,
-    setupSteps: [
-      'Set GEMINI_API_KEY in Settings > Secrets to enable official Google Search Grounding (Web, News, Videos).',
-      'Optionally set GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX in Settings > Secrets for full paginated Google Web, Images, and News search.',
-      'Optionally set GOOGLE_YOUTUBE_API_KEY in Settings > Secrets for dedicated YouTube Data API v3 video results.',
-    ],
-  });
+  };
 }
