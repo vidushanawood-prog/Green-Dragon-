@@ -57,6 +57,7 @@ import {
   resolveInputToUrl,
   saveVaultState,
 } from './vault/storage';
+import { loadGoogleCseScript } from './utils/googleCse';
 
 function createTab(overrides: Partial<BrowserTab> = {}): BrowserTab {
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -117,6 +118,7 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCategory, setSearchCategory] = useState<SearchCategory>('web');
+  const [searchNonce, setSearchNonce] = useState(0);
   const [sessionDownloadUrls, setSessionDownloadUrls] = useState<Record<string, string>>({});
   const [pendingExplainText, setPendingExplainText] = useState('');
   const [pendingAskPrompt, setPendingAskPrompt] = useState('');
@@ -153,6 +155,11 @@ export default function App() {
         }
       )
       .catch(() => {});
+  }, []);
+
+  // Pre-warm official Google Programmable Search script once per SPA session
+  useEffect(() => {
+    loadGoogleCseScript().catch(() => {});
   }, []);
 
   // Apply theme preset, accent color, language, and high-contrast attribute to root HTML element
@@ -281,6 +288,7 @@ export default function App() {
       const cleaned = query.trim();
       setSearchQuery(cleaned);
       setSearchCategory(category);
+      setSearchNonce((n) => n + 1);
       if (cleaned && !activeTab?.isPrivate) {
         recordSearchHistory(cleaned, category);
       }
@@ -309,8 +317,13 @@ export default function App() {
       const trimmed = rawInput.trim();
       if (!trimmed) return;
 
-      // Route non-URL search queries to dedicated GREEN DRAGON Search when selected as active engine
-      if (!targetTabId && !isLikelyUrl(trimmed) && activeEngine.id === 'green-dragon') {
+      // Route non-URL search queries from both top address bar and home search bar
+      // directly into GREEN DRAGON Search powered by Google Programmable Search
+      if (
+        !targetTabId &&
+        !isLikelyUrl(trimmed) &&
+        (activeEngine.id === 'green-dragon' || activeEngine.id === 'google')
+      ) {
         handleOpenSearch(trimmed, 'web');
         return;
       }
@@ -1083,6 +1096,7 @@ export default function App() {
             <DragonSearchScreen
               initialQuery={searchQuery}
               initialCategory={searchCategory}
+              searchNonce={searchNonce}
               safeSearch={vault.safeSearch}
               searchHistory={vault.searchHistory}
               providerStatus={searchProviders}

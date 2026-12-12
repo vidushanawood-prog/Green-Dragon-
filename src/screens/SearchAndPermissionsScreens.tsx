@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowLeft, Check, CheckCircle2, Globe, Info, Plus, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, CheckCircle2, Globe, Plus, Trash2 } from 'lucide-react';
 import type {
   GoogleSearchStatus,
   PermissionValue,
@@ -21,7 +21,6 @@ interface SearchEngineManagerProps {
 export function SearchEngineManagerScreen({
   engines,
   activeId,
-  searchProviders,
   onSelect,
   onAddCustom,
   onRemoveCustom,
@@ -60,59 +59,25 @@ export function SearchEngineManagerScreen({
           <div>
             <h1 className="font-display text-2xl font-bold text-zinc-50">Search Engine Manager</h1>
             <p className="text-xs text-zinc-400">
-              GREEN DRAGON Search uses official server-side Google Search integrations by default
+              GREEN DRAGON Search is powered by Google Programmable Search by default
             </p>
           </div>
         </div>
 
-        {searchProviders && (
-          <div className="nx-glass mt-5 rounded-2xl p-4">
-            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
-              <Info className="h-4 w-4 shrink-0" />
-              <span>GREEN DRAGON Search — Official Google Provider Status</span>
-            </div>
-            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
-              {[
-                {
-                  label: 'Google Programmable Search API',
-                  ready: searchProviders.googleCustomSearchConfigured,
-                  detail: searchProviders.googleCustomSearchConfigured
-                    ? 'Web, Images, Videos, News'
-                    : 'Not configured (GOOGLE_CSE_API_KEY + GOOGLE_CSE_CX)',
-                },
-                {
-                  label: 'Google Search Grounding',
-                  ready: searchProviders.googleSearchGroundingConfigured,
-                  detail: searchProviders.googleSearchGroundingConfigured
-                    ? 'Connected via GEMINI_API_KEY'
-                    : 'Not configured (GEMINI_API_KEY)',
-                },
-                {
-                  label: 'YouTube Data API v3',
-                  ready: searchProviders.youtubeDataApiConfigured,
-                  detail: searchProviders.youtubeDataApiConfigured
-                    ? 'Dedicated Video Search'
-                    : 'Optional (GOOGLE_YOUTUBE_API_KEY)',
-                },
-              ].map((svc) => (
-                <div
-                  key={svc.label}
-                  className="rounded-xl border border-emerald-500/15 bg-black/45 px-3 py-2.5"
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                    <CheckCircle2
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        svc.ready ? 'text-emerald-400' : 'text-zinc-600'
-                      }`}
-                    />
-                    <span className="truncate">{svc.label}</span>
-                  </div>
-                  <p className="mt-1 text-[11px] text-zinc-400">{svc.detail}</p>
-                </div>
-              ))}
+        <div className="nx-glass mt-5 flex items-center justify-between gap-3 rounded-2xl p-4">
+          <div className="flex items-center gap-3">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <div>
+              <p className="text-xs font-semibold text-zinc-100">
+                Google Programmable Search Active
+              </p>
+              <p className="mt-0.5 text-[11px] text-zinc-400">
+                Engine ID <span className="font-mono text-emerald-300">45e99645362094a08</span> ·
+                Integrated directly into GREEN DRAGON Search
+              </p>
             </div>
           </div>
-        )}
+        </div>
 
         <div className="mt-6 divide-y divide-emerald-500/10 overflow-hidden rounded-3xl border border-emerald-500/15 bg-[#06110c]/90">
           {engines.map((engine) => {
